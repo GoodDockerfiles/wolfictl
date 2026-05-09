@@ -1,6 +1,9 @@
 package cli
 
 import (
+	"archive/tar"
+	"bufio"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -11,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -26,7 +30,9 @@ import (
 func cmdApk() *cobra.Command {
 	cmd := &cobra.Command{Use: "apk"}
 	cmd.AddCommand(cmdCp())
+	cmd.AddCommand(cmdCpAll())
 	cmd.AddCommand(cmdApkLs())
+	cmd.AddCommand(cmdApkPi())
 	return cmd
 }
 
@@ -72,7 +78,13 @@ func cmdCp() *cobra.Command {
 			for _, pkg := range packages {
 				pkg := pkg
 				errg.Go(func() error {
-					fn := filepath.Join(outDir, arch, pkg.Filename())
+					destDir := filepath.Join(outDir, arch)
+					fn := filepath.Join(destDir, pkg.Filename())
+					// Reject filenames that would escape destDir (e.g. "../foo.apk")
+					// or land in a subdirectory — guards against untrusted indexes.
+					if filepath.Dir(fn) != destDir {
+						return fmt.Errorf("package %q has unsafe filename %q", pkg.Name, pkg.Filename())
+					}
 					if _, err := os.Stat(fn); err == nil {
 						log.Printf("skipping %s: already exists", fn)
 						return nil
@@ -199,11 +211,227 @@ func cmdCp() *cobra.Command {
 	return cmd
 }
 
+func cmdCpAll() *cobra.Command {
+	var latest bool
+	var indexURL, outDir, gcsPath, packageFilter string
+	var limit, offset int
+	cmd := &cobra.Command{
+		Use:          "cpall",
+		SilenceUsage: true,
+		Args:         cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if offset < 0 || limit < 0 {
+				return fmt.Errorf("--offset and --limit must be >= 0")
+			}
+
+			errg, ctx := errgroup.WithContext(cmd.Context())
+			errg.SetLimit(16)
+
+			repoURL := strings.TrimSuffix(indexURL, "/APKINDEX.tar.gz")
+
+			index, arch, err := fetchAPKIndex(ctx, indexURL)
+			if err != nil {
+				return err
+			}
+
+			// Clone so filtering doesn't mutate index.Packages' backing array.
+			packages := slices.Clone(index.Packages)
+
+			if packageFilter != "" {
+				re, err := regexp.Compile(packageFilter)
+				if err != nil {
+					return fmt.Errorf("compiling --package-filter regex %q: %w", packageFilter, err)
+				}
+				packages = slices.DeleteFunc(packages, func(pkg *apk.Package) bool {
+					return !re.MatchString(pkg.Name)
+				})
+			}
+
+			if latest {
+				packages = onlyLatest(packages)
+			}
+
+			// Sort for deterministic pagination — onlyLatest returns map values
+			// (random order), and even raw index order isn't contractually stable.
+			slices.SortFunc(packages, func(a, b *apk.Package) int {
+				if c := strings.Compare(a.Name, b.Name); c != 0 {
+					return c
+				}
+				return strings.Compare(a.Version, b.Version)
+			})
+
+			if len(packages) == 0 {
+				return fmt.Errorf("no packages match the given filters")
+			}
+
+			filteredCount := len(packages)
+			if offset >= filteredCount {
+				return fmt.Errorf("--offset %d is past end of filtered set (%d packages)", offset, filteredCount)
+			}
+			packages = packages[offset:]
+
+			if limit > 0 && limit < len(packages) {
+				packages = packages[:limit]
+			}
+
+			log.Printf("copying %d packages for %s (offset=%d, filtered total=%d)", len(packages), arch, offset, filteredCount)
+
+			for _, pkg := range packages {
+				pkg := pkg
+				errg.Go(func() error {
+					destDir := filepath.Join(outDir, arch)
+					fn := filepath.Join(destDir, pkg.Filename())
+					// Reject filenames that would escape destDir (e.g. "../foo.apk")
+					// or land in a subdirectory — guards against untrusted indexes.
+					if filepath.Dir(fn) != destDir {
+						return fmt.Errorf("package %q has unsafe filename %q", pkg.Name, pkg.Filename())
+					}
+					if _, err := os.Stat(fn); err == nil {
+						log.Printf("skipping %s: already exists", fn)
+						return nil
+					}
+
+					var rc io.ReadCloser
+					if gcsPath == "" {
+						u, err := url.Parse(fmt.Sprintf("%s/%s", repoURL, pkg.Filename()))
+						if err != nil {
+							return err
+						}
+						log.Println("downloading", u.Redacted())
+						req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+						if err != nil {
+							return err
+						}
+						if err := auth.DefaultAuthenticators.AddAuth(ctx, req); err != nil {
+							return err
+						}
+						resp, err := http.DefaultClient.Do(req)
+						if err != nil {
+							return err
+						}
+						defer resp.Body.Close()
+						if resp.StatusCode >= 400 {
+							return fmt.Errorf("GET %q: status %d: %s", u.Redacted(), resp.StatusCode, resp.Status)
+						}
+
+						if err := os.MkdirAll(filepath.Join(outDir, arch), 0o755); err != nil {
+							return err
+						}
+						rc = resp.Body
+					} else {
+						gcsPath := strings.TrimPrefix(gcsPath, "gs://")
+						bucket, path, _ := strings.Cut(gcsPath, "/")
+						fullPath := filepath.Join(path, arch, pkg.Filename())
+						log.Printf("downloading gs://%s/%s", bucket, fullPath)
+
+						client, err := storage.NewClient(ctx)
+						if err != nil {
+							return err
+						}
+						rc, err = client.Bucket(bucket).Object(fullPath).NewReader(ctx)
+						if err != nil {
+							return err
+						}
+						defer rc.Close()
+					}
+
+					if err := os.MkdirAll(filepath.Dir(fn), 0o755); err != nil {
+						return err
+					}
+					// Write to .part then rename so an interrupted copy can't
+					// leave a truncated file at fn — the next run's
+					// skip-if-exists check would treat it as a complete download.
+					tmp := fn + ".part"
+					f, err := os.Create(tmp)
+					if err != nil {
+						return err
+					}
+					if _, err := io.Copy(f, rc); err != nil {
+						f.Close()
+						os.Remove(tmp)
+						return err
+					}
+					if err := f.Close(); err != nil {
+						os.Remove(tmp)
+						return err
+					}
+					if err := os.Rename(tmp, fn); err != nil {
+						os.Remove(tmp)
+						return err
+					}
+					log.Printf("wrote %s", fn)
+					return nil
+				})
+			}
+
+			if err := errg.Wait(); err != nil {
+				return err
+			}
+
+			index.Packages = nil
+
+			if err := filepath.WalkDir(filepath.Join(outDir, arch), func(path string, _ fs.DirEntry, err error) error {
+				if err != nil {
+					return err
+				}
+				if !strings.HasSuffix(path, ".apk") {
+					return nil
+				}
+
+				f, err := os.Open(path)
+				if err != nil {
+					return err
+				}
+				defer f.Close()
+
+				stat, err := f.Stat()
+				if err != nil {
+					return err
+				}
+
+				pkg, err := apk.ParsePackage(ctx, f, uint64(stat.Size())) //nolint:gosec
+				if err != nil {
+					log.Printf("warning: skipping unparseable apk %s: %v", path, err)
+					return nil
+				}
+				index.Packages = append(index.Packages, pkg)
+				return nil
+			}); err != nil {
+				return err
+			}
+			fn := filepath.Join(outDir, arch, "APKINDEX.tar.gz")
+			log.Printf("writing index: %s (%d total packages)", fn, len(index.Packages))
+			f, err := os.Create(fn)
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			r, err := apk.ArchiveFromIndex(index)
+			if err != nil {
+				return err
+			}
+			if _, err := io.Copy(f, r); err != nil {
+				return err
+			}
+
+			return nil
+		},
+	}
+	cmd.Flags().StringVarP(&outDir, "out-dir", "o", "./packages", "directory to copy packages to")
+	cmd.Flags().StringVarP(&indexURL, "index", "i", "https://packages.wolfi.dev/os/x86_64/APKINDEX.tar.gz", "APKINDEX.tar.gz URL")
+	cmd.Flags().BoolVar(&latest, "latest", false, "copy only the latest version of each package")
+	cmd.Flags().StringVar(&gcsPath, "gcs", "", "copy objects from a GCS bucket")
+	cmd.Flags().IntVar(&limit, "limit", 10, "max number of packages to copy after --offset (0 = no limit)")
+	cmd.Flags().IntVar(&offset, "offset", 0, "skip this many packages from the start of the filtered, name-sorted set (use with --limit for pagination)")
+	cmd.Flags().StringVar(&packageFilter, "package-filter", "", "only copy packages whose name matches this regex (unanchored)")
+	return cmd
+}
+
 func cmdApkLs() *cobra.Command {
 	var full bool
 	var latest bool
 	var j bool
-	var packageFilter string
+	var packageFilter, packageFilterRegex string
 	var newerThan time.Duration
 
 	cmd := &cobra.Command{
@@ -230,6 +458,16 @@ func cmdApkLs() *cobra.Command {
 			if packageFilter != "" {
 				packages = slices.DeleteFunc(packages, func(pkg *apk.Package) bool {
 					return pkg.Name != packageFilter
+				})
+			}
+
+			if packageFilterRegex != "" {
+				re, err := regexp.Compile(packageFilterRegex)
+				if err != nil {
+					return fmt.Errorf("compiling --package-filter regex %q: %w", packageFilterRegex, err)
+				}
+				packages = slices.DeleteFunc(packages, func(pkg *apk.Package) bool {
+					return !re.MatchString(pkg.Name)
 				})
 			}
 
@@ -265,12 +503,129 @@ func cmdApkLs() *cobra.Command {
 	}
 
 	cmd.Flags().StringVarP(&packageFilter, "package", "P", "", "print only packages with the given name")
+	cmd.Flags().StringVar(&packageFilterRegex, "package-filter", "", "print only packages whose name matches this regex (unanchored)")
 	cmd.Flags().BoolVar(&latest, "latest", false, "print only the latest version of each package")
 	cmd.Flags().BoolVar(&full, "full", false, "print the full url or path")
 	cmd.Flags().BoolVar(&j, "json", false, "print each package as json")
 	cmd.Flags().DurationVar(&newerThan, "newer-than", 0, "print only packages newer than this duration ago")
 
 	return cmd
+}
+
+func cmdApkPi() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:          "pi <target>",
+		Short:        "Package info — list the files inside an .apk package (local path or http(s) URL)",
+		Example:      "wolfictl apk pi ./packages/x86_64/ca-certificates-20251003-r0.apk\nwolfictl apk pi https://packages.wolfi.dev/os/x86_64/ca-certificates-20251003-r0.apk",
+		Args:         cobra.ExactArgs(1),
+		SilenceUsage: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			target := args[0]
+
+			rc, err := openAPK(ctx, target)
+			if err != nil {
+				return err
+			}
+			defer rc.Close()
+
+			gz, err := gzip.NewReader(rc)
+			if err != nil {
+				return fmt.Errorf("reading %q as gzip: %w", target, err)
+			}
+			defer gz.Close()
+
+			w := cmd.OutOrStdout()
+			// An apk is a concatenation of independent gzip-wrapped tar
+			// streams (signature / control / data). gzip.Reader transparently
+			// joins the gzip streams, but each inner tar archive has its own
+			// end-of-archive marker. We re-create tar.NewReader for each
+			// archive, skipping any zero-byte padding between them, and stop
+			// when the gzip stream is fully drained.
+			br := bufio.NewReader(gz)
+			for {
+				// Skip zero-byte padding between archives (or trailing). A
+				// valid tar header's first byte is the first byte of a
+				// filename, which cannot be NUL.
+				for {
+					b, err := br.Peek(1)
+					if err == io.EOF {
+						return nil
+					}
+					if err != nil {
+						return fmt.Errorf("reading %q: %w", target, err)
+					}
+					if b[0] != 0 {
+						break
+					}
+					if _, err := br.Discard(1); err != nil {
+						return fmt.Errorf("reading %q: %w", target, err)
+					}
+				}
+				tr := tar.NewReader(br)
+				for {
+					hdr, err := tr.Next()
+					if err == io.EOF {
+						break
+					}
+					if err != nil {
+						return fmt.Errorf("reading tar entry from %q: %w", target, err)
+					}
+					name := hdr.Name
+					if hdr.Linkname != "" {
+						name = fmt.Sprintf("%s -> %s", name, hdr.Linkname)
+					}
+					fmt.Fprintf(w, "%s %d/%d %10d %s %s\n",
+						hdr.FileInfo().Mode(),
+						hdr.Uid, hdr.Gid,
+						hdr.Size,
+						hdr.ModTime.UTC().Format("2006-01-02 15:04"),
+						name,
+					)
+				}
+			}
+		},
+	}
+	return cmd
+}
+
+func openAPK(ctx context.Context, target string) (io.ReadCloser, error) {
+	if strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://") {
+		u, err := url.Parse(target)
+		if err != nil {
+			return nil, fmt.Errorf("parsing %q: %w", target, err)
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+		if err != nil {
+			return nil, err
+		}
+		if err := auth.DefaultAuthenticators.AddAuth(ctx, req); err != nil {
+			return nil, fmt.Errorf("adding auth: %w", err)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode >= 400 {
+			resp.Body.Close()
+			return nil, fmt.Errorf("GET %q: status %d: %s", u.Redacted(), resp.StatusCode, resp.Status)
+		}
+		return resp.Body, nil
+	}
+	f, err := os.Open(target)
+	if err != nil {
+		return nil, err
+	}
+	stat, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	if stat.IsDir() {
+		f.Close()
+		return nil, fmt.Errorf("%q is a directory, expected an .apk file", target)
+	}
+	return f, nil
 }
 
 func fetchAPKIndex(ctx context.Context, indexURL string) (*apk.APKIndex, string, error) {

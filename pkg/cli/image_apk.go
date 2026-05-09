@@ -11,6 +11,7 @@ import (
 	"github.com/anchore/stereoscope/pkg/image"
 	"github.com/anchore/syft/syft"
 	"github.com/anchore/syft/syft/artifact"
+	"github.com/anchore/syft/syft/cataloging"
 	"github.com/anchore/syft/syft/pkg"
 	"github.com/anchore/syft/syft/sbom"
 	"github.com/anchore/syft/syft/source/stereoscopesource"
@@ -51,7 +52,11 @@ func cmdImageAPK() *cobra.Command {
 
 			defer imgSource.Close()
 
-			cfg := syft.DefaultCreateSBOMConfig()
+			// Drop the RPM cataloger — this command only supports wolfi/chainguard
+			// images and only reads APK packages from the SBOM. Keeping it in would
+			// pull in a sqlite driver dependency for newer RPM DB formats.
+			cfg := syft.DefaultCreateSBOMConfig().
+				WithCatalogerSelection(cataloging.NewSelectionRequest().WithRemovals("rpm"))
 			imgSBOM, err := syft.CreateSBOM(cmd.Context(), imgSource, cfg)
 			if err != nil {
 				return fmt.Errorf("unable to create SBOM: %w", err)
