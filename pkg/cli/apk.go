@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -21,10 +22,12 @@ import (
 
 	"chainguard.dev/apko/pkg/apk/apk"
 	"chainguard.dev/apko/pkg/apk/auth"
+	apkotypes "chainguard.dev/apko/pkg/build/types"
 	"cloud.google.com/go/storage"
 	"github.com/spf13/cobra"
 	"golang.org/x/exp/maps"
 	"golang.org/x/sync/errgroup"
+	"gopkg.in/yaml.v3"
 )
 
 func cmdApk() *cobra.Command {
@@ -33,6 +36,7 @@ func cmdApk() *cobra.Command {
 	cmd.AddCommand(cmdCpAll())
 	cmd.AddCommand(cmdApkLs())
 	cmd.AddCommand(cmdApkPi())
+	cmd.AddCommand(cmdApkExtractLockedConfigs())
 	return cmd
 }
 
@@ -587,6 +591,156 @@ func cmdApkPi() *cobra.Command {
 		},
 	}
 	return cmd
+}
+
+// lockedConfigFile is the outer envelope of a Chainguard locked_config.json
+// (e.g. https://raw.githubusercontent.com/chainguard-images/images/refs/heads/main/images/static/locked_config.json).
+type lockedConfigFile struct {
+	ImageLocks map[string]struct {
+		Configs    map[string]string `json:"configs"`
+		DevConfigs map[string]string `json:"devConfigs"`
+	} `json:"imageLocks"`
+}
+
+// lockedInnerConfig is the shape of each configs[arch] / devConfigs[arch]
+// value after the inner JSON-string is decoded: a single "config" key whose
+// value is an apko ImageConfiguration.
+type lockedInnerConfig struct {
+	Config apkotypes.ImageConfiguration `json:"config"`
+}
+
+func cmdApkExtractLockedConfigs() *cobra.Command {
+	var exactPackageVersions bool
+	cmd := &cobra.Command{
+		Use:   "extract-locked-configs <target>",
+		Short: "Extract per-variant apko YAML configs from a Chainguard locked_config.json",
+		Example: "wolfictl apk extract-locked-configs ./locked_config.json\n" +
+			"wolfictl apk extract-locked-configs https://raw.githubusercontent.com/chainguard-images/images/refs/heads/main/images/static/locked_config.json",
+		Args:         cobra.ExactArgs(1),
+		SilenceUsage: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+
+			destDir, err := os.Getwd()
+			if err != nil {
+				return fmt.Errorf("getting working directory: %w", err)
+			}
+
+			rc, err := openAPK(ctx, args[0])
+			if err != nil {
+				return err
+			}
+			defer rc.Close()
+
+			data, err := io.ReadAll(rc)
+			if err != nil {
+				return fmt.Errorf("reading %q: %w", args[0], err)
+			}
+
+			var lc lockedConfigFile
+			if err := json.Unmarshal(data, &lc); err != nil {
+				return fmt.Errorf("parsing locked config JSON: %w", err)
+			}
+
+			variantNames := maps.Keys(lc.ImageLocks)
+			slices.Sort(variantNames)
+			for _, variant := range variantNames {
+				vl := lc.ImageLocks[variant]
+				flavors := []struct {
+					label string
+					src   map[string]string
+				}{
+					{variant, vl.Configs},
+					{variant + "-dev", vl.DevConfigs},
+				}
+				for _, fl := range flavors {
+					if len(fl.src) == 0 {
+						continue
+					}
+
+					parsed := make(map[string]apkotypes.ImageConfiguration, len(fl.src))
+					for arch, raw := range fl.src {
+						var inner lockedInnerConfig
+						if err := json.Unmarshal([]byte(raw), &inner); err != nil {
+							return fmt.Errorf("parsing inner config for %s/%s: %w", fl.label, arch, err)
+						}
+						if !exactPackageVersions {
+							stripPackageVersions(&inner.Config)
+						}
+						parsed[arch] = inner.Config
+					}
+
+					toEmit := pickLockedConfigEntriesToEmit(parsed)
+
+					archNames := maps.Keys(toEmit)
+					slices.Sort(archNames)
+					for _, arch := range archNames {
+						cfg := toEmit[arch]
+						basename := fmt.Sprintf("apko_config_%s_%s.yaml", fl.label, arch)
+						fn := filepath.Join(destDir, basename)
+						// Defense against a locked config whose variant or arch
+						// name contains path separators or "..": after the join
+						// + clean, fn's parent dir must still be destDir.
+						if filepath.Dir(fn) != destDir {
+							return fmt.Errorf("variant %q + arch %q produces unsafe filename %q", fl.label, arch, basename)
+						}
+						out, err := yaml.Marshal(cfg)
+						if err != nil {
+							return fmt.Errorf("encoding %s/%s as YAML: %w", fl.label, arch, err)
+						}
+						if err := os.WriteFile(fn, out, 0o644); err != nil {
+							return fmt.Errorf("writing %s: %w", fn, err)
+						}
+						log.Printf("wrote %s", fn)
+					}
+				}
+			}
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&exactPackageVersions, "exact-package-versions", true,
+		"keep exact package version pins from the locked config (set to false to strip everything after '=' so apko resolves the latest)")
+	return cmd
+}
+
+// stripPackageVersions removes any "=<version>" suffix from each entry in
+// cfg.Contents.Packages — used when --exact-package-versions=false to produce
+// an unpinned apko config.
+func stripPackageVersions(cfg *apkotypes.ImageConfiguration) {
+	for i, p := range cfg.Contents.Packages {
+		if idx := strings.Index(p, "="); idx >= 0 {
+			cfg.Contents.Packages[i] = p[:idx]
+		}
+	}
+}
+
+// pickLockedConfigEntriesToEmit decides which parsed arch entries to write:
+//   - If an "index" entry exists and every other arch entry equals it modulo
+//     the Archs field, return only {"index": indexCfg} (consolidated).
+//   - Otherwise return parsed unchanged (caller emits one file per entry).
+func pickLockedConfigEntriesToEmit(parsed map[string]apkotypes.ImageConfiguration) map[string]apkotypes.ImageConfiguration {
+	idx, hasIndex := parsed["index"]
+	if !hasIndex || len(parsed) == 1 {
+		return parsed
+	}
+	for arch, cfg := range parsed {
+		if arch == "index" {
+			continue
+		}
+		if !archIgnoringEqual(cfg, idx) {
+			return parsed
+		}
+	}
+	return map[string]apkotypes.ImageConfiguration{"index": idx}
+}
+
+// archIgnoringEqual reports whether a and b are deeply equal after zeroing
+// out the Archs field on local copies. Both args are pass-by-value, so the
+// caller's structs are untouched.
+func archIgnoringEqual(a, b apkotypes.ImageConfiguration) bool {
+	a.Archs = nil
+	b.Archs = nil
+	return reflect.DeepEqual(a, b)
 }
 
 func openAPK(ctx context.Context, target string) (io.ReadCloser, error) {
